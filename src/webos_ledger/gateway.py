@@ -4,16 +4,18 @@ from .ledger import LedgerError, account_subject, credit_amount
 
 FIELDS = {
     "statement": (set(), {"before", "limit", "treasury"}),
+    "recipient": ({"username"}, set()),
     "grant": ({"reference", "target", "amount"}, set()),
     "reverse": ({"reference"}, set()),
 }
 
 
 class LedgerGateway:
-    def __init__(self, ledger, active_subject, account_timing=None):
+    def __init__(self, ledger, active_subject, account_timing=None, find_recipient=None):
         self.ledger = ledger
         self.active_subject = active_subject
         self.account_timing = account_timing
+        self.find_recipient = find_recipient
 
     def dispatch(self, principal, request):
         if principal.kind != "registered" or not self.active_subject(principal.sub):
@@ -36,6 +38,14 @@ class LedgerGateway:
             return statement
         if not self.ledger.is_operator(actor):
             raise LedgerError("Treasury permission is required.")
+        if op == "recipient":
+            username = request["username"]
+            if self.find_recipient is None or not isinstance(username, str) or not 1 <= len(username) <= 64:
+                raise LedgerError("Enter an account username.")
+            target = self.find_recipient(username)
+            if target is None:
+                raise LedgerError("No active account has that username.")
+            return {"subject": target}
         if op == "reverse":
             return self.ledger.reverse(actor, request["reference"])
         target = account_subject(request["target"])
