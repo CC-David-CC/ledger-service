@@ -35,7 +35,7 @@ class LedgerGateway:
                 before=request.get("before"), limit=request.get("limit", 50),
             )
             if self.account_timing is not None and not request.get("treasury", False):
-                statement["accountTiming"] = self.account_timing(actor)
+                statement["accountTiming"] = self.account_timing(actor, available=int(statement["available"]))
             if request.get("treasury", False):
                 statement["totalSupply"] = str(SUPPLY)
             return statement
