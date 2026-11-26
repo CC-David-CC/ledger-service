@@ -9,7 +9,7 @@ import stat
 import time
 import uuid
 
-SUPPLY = 10**18
+SUPPLY = 9_000_000_000_000_000_000
 TREASURY = "treasury"
 SUBJECT = re.compile(r"user:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 REFERENCE = re.compile(r"[A-Za-z0-9:/._-]{1,180}")
@@ -126,15 +126,19 @@ class Ledger:
                 self._install(db)
         else:
             with self.connection() as db:
-                issue = self._find(db, "treasury:issuance")
-                if not issue or issue["amount"] != SUPPLY:
-                    raise LedgerError("The Treasury must be initialized before the ledger can open.")
+                self._verified_issuance(db)
 
     @staticmethod
     def _install(db):
         for statement in SCHEMA.split(";"):
             if statement.strip():
                 db.execute(statement)
+
+    def _verified_issuance(self, db):
+        issue = self._find(db, "treasury:issuance")
+        if issue is None or issue["amount"] != SUPPLY:
+            raise LedgerError("The Treasury must have the configured initial supply.")
+        return issue
 
     @contextmanager
     def connection(self, *, write=False):
@@ -153,7 +157,7 @@ class Ledger:
             if row:
                 if row["operator"] != operator:
                     raise LedgerError("The Treasury already has an operator.")
-                return self._result(self._find(db, "treasury:issuance"))
+                return self._result(self._verified_issuance(db))
             db.execute("INSERT INTO treasury VALUES (1, ?)", (operator,))
             db.execute("INSERT INTO wallets(id, bucket) VALUES (?, 'treasury')", (TREASURY,))
             op = self._create(db, "treasury:issuance", None, "issue", SUPPLY, "Treasury issuance")

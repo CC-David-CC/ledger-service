@@ -20,7 +20,8 @@ class LedgerTest(unittest.TestCase):
         self.ledger.initialize(OWNER)
 
     def test_initialization_and_retry_keep_the_exact_supply(self):
-        self.ledger.initialize(OWNER)
+        issuance = self.ledger.initialize(OWNER)
+        self.assertEqual(issuance["amount"], "9000000000000000000")
         self.ledger.signup(USER)
         self.ledger.signup(USER)
         with self.assertRaises(LedgerError):
@@ -30,6 +31,14 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(reopened.statement(OWNER)["balance"], "0")
         self.assertEqual(reopened.statement(USER)["trial"], "10000")
         self.assertEqual(len(reopened.statement(USER)["entries"]), 1)
+
+    def test_exact_balance_when_the_full_treasury_supply_moves(self):
+        self.ledger.grant(OWNER, "all-credits", USER, SUPPLY)
+        self.assertEqual(self.ledger.statement(USER)["available"], "9000000000000000000")
+        self.assertEqual(self.ledger.statement(OWNER, treasury=True)["available"], "0")
+        self.ledger.reserve("full-balance", USER, SUPPLY, "Exercise the SQLite integer limit")
+        self.ledger.settle("full-balance", USER)
+        self.assertEqual(self.ledger.statement(OWNER, treasury=True)["available"], "9000000000000000000")
 
     def test_treasury_permission_and_reference_binding(self):
         with self.assertRaises(LedgerError):
