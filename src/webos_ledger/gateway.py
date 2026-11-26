@@ -1,6 +1,6 @@
 """Dispatch signed WebOS operations to the ledger."""
 
-from .ledger import LedgerError, account_subject, credit_amount
+from .ledger import SUPPLY, LedgerError, account_subject, credit_amount
 
 FIELDS = {
     "statement": (set(), {"before", "limit", "treasury"}),
@@ -36,6 +36,8 @@ class LedgerGateway:
             )
             if self.account_timing is not None and not request.get("treasury", False):
                 statement["accountTiming"] = self.account_timing(actor)
+            if request.get("treasury", False):
+                statement["totalSupply"] = str(SUPPLY)
             return statement
         if not self.ledger.is_operator(actor):
             raise LedgerError("Treasury permission is required.")

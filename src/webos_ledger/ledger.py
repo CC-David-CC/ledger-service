@@ -10,6 +10,8 @@ import time
 import uuid
 
 SUPPLY = 9_000_000_000_000_000_000
+SIGNUP_AMOUNT = 10_000
+RENEWAL_PRICE = 200
 TREASURY = "treasury"
 SUBJECT = re.compile(r"user:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 REFERENCE = re.compile(r"[A-Za-z0-9:/._-]{1,180}")
@@ -229,7 +231,7 @@ class Ledger:
 
     def signup(self, subject):
         subject = account_subject(subject)
-        return self._grant("signup:" + subject, subject, 10_000, "Signup grant", "trial")
+        return self._grant("signup:" + subject, subject, SIGNUP_AMOUNT, "Signup grant", "trial")
 
     def grant(self, actor, reference, subject, amount):
         actor = account_subject(actor)
@@ -308,7 +310,7 @@ class Ledger:
         subject = account_subject(subject)
         ref = self._renewal_reference(subject, due)
         with self.connection(write=True) as db:
-            self._reserve(db, ref, subject, 200, "Four-hour renewal")
+            self._reserve(db, ref, subject, RENEWAL_PRICE, "Four-hour renewal")
             return self._finish(db, ref, subject, "posted")
 
     @staticmethod
@@ -327,7 +329,7 @@ class Ledger:
             if row := self._find(db, "retire:" + subject):
                 return self._result(row)
             try:
-                self._reserve(db, ref, subject, 200, "Four-hour renewal")
+                self._reserve(db, ref, subject, RENEWAL_PRICE, "Four-hour renewal")
             except InsufficientCredits:
                 return self._retire(db, subject)
             return self._finish(db, ref, subject, "posted")
