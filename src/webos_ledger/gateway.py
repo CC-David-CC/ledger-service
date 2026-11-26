@@ -11,14 +11,15 @@ FIELDS = {
 
 
 class LedgerGateway:
-    def __init__(self, ledger, active_subject, account_timing=None, find_recipient=None):
+    def __init__(self, ledger, active_subject, active_session, account_timing=None, find_recipient=None):
         self.ledger = ledger
         self.active_subject = active_subject
+        self.active_session = active_session
         self.account_timing = account_timing
         self.find_recipient = find_recipient
 
     def dispatch(self, principal, request):
-        if principal.kind != "registered" or not self.active_subject(principal.sub):
+        if principal.kind != "registered" or not self.active_session(principal.sub, principal.sid):
             raise LedgerError("Sign in to use Ledger.")
         op = request.get("operation")
         if not isinstance(op, str) or op not in FIELDS:
