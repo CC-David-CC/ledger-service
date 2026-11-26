@@ -1,5 +1,5 @@
 """Whole-credit accounting for WebOS."""
 
-from .ledger import InsufficientCredits, Ledger, LedgerError, SUPPLY
+from .ledger import InsufficientCredits, Ledger, LedgerError, RetiredAccount, SUPPLY
 
-__all__ = ["InsufficientCredits", "Ledger", "LedgerError", "SUPPLY"]
+__all__ = ["InsufficientCredits", "Ledger", "LedgerError", "RetiredAccount", "SUPPLY"]

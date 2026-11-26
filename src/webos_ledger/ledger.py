@@ -75,6 +75,9 @@ class LedgerError(ValueError):
 class InsufficientCredits(LedgerError):
     """A definite insufficient-balance decision."""
 
+class RetiredAccount(LedgerError):
+    """This subject can no longer start a ledger operation."""
+
 
 def account_subject(value):
     if not isinstance(value, str) or not SUBJECT.fullmatch(value):
@@ -211,7 +214,7 @@ class Ledger:
     @staticmethod
     def _require_active(db, subject):
         if db.execute("SELECT 1 FROM retired WHERE subject=?", (subject,)).fetchone():
-            raise LedgerError("This credit account has been retired.")
+            raise RetiredAccount("This credit account has been retired.")
 
     @staticmethod
     def _move(db, op, source, destination, amount):
