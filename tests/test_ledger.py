@@ -3,10 +3,13 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from types import SimpleNamespace
 import unittest
 from uuid import UUID
 
 from webos_ledger import InsufficientCredits, Ledger, LedgerError, SUPPLY
+from webos_ledger.gateway import LedgerGateway
+from webos_ledger.ledger import OPERATIONS
 
 OWNER, USER, OTHER = ("user:" + str(UUID(int=n)) for n in range(1, 4))
 
@@ -51,6 +54,89 @@ class LedgerTest(unittest.TestCase):
             self.ledger.grant(OWNER, "ref", OTHER, 1)
         self.assertEqual(self.ledger.statement(USER)["balance"], "1")
         self.assertEqual(self.ledger.statement(OTHER)["entries"], [])
+
+    def test_transfer_minimum_held_wallet_and_matching_statements(self):
+        self.ledger.signup(USER)
+        self.ledger.grant(OWNER, "fund", USER, 20_000)
+        with self.assertRaisesRegex(LedgerError, "20,000"):
+            self.ledger.transfer(USER, "under", OTHER, 19_999)
+        with self.assertRaisesRegex(LedgerError, "different account"):
+            self.ledger.transfer(USER, "self", USER, 20_000)
+        self.ledger.reserve("gpu:pending", USER, 10_001, "Test regular held credit")
+        self.assertEqual(self.ledger.statement(USER)["transferable"], "19999")
+        with self.assertRaises(InsufficientCredits):
+            self.ledger.transfer(USER, "fund", OTHER, 20_000)
+        self.ledger.release("gpu:pending", USER)
+        treasury = self.ledger.statement(OWNER, treasury=True)
+        transfer = self.ledger.transfer(USER, "send", OTHER, 20_000)
+        self.assertEqual(self.ledger.transfer(USER, "send", OTHER, 20_000, recipient_active=False), transfer)
+        with self.assertRaisesRegex(LedgerError, "different recipient"):
+            self.ledger.transfer(USER, "send", OWNER, 20_000)
+        self.assertEqual(self.ledger.statement(USER)["available"], "10000")
+        self.assertEqual(self.ledger.statement(OTHER)["available"], "20000")
+        self.assertEqual(self.ledger.statement(OWNER, treasury=True), treasury)
+        for member, delta, label in ((USER, "-20000", "Transfer sent"), (OTHER, "20000", "Transfer received")):
+            entry = self.ledger.statement(member, limit=1)["entries"][0]
+            self.assertEqual((entry["reference"], entry["delta"], entry["description"]),
+                             (transfer["reference"], delta, label))
+        self.assertEqual(self.ledger.statement(OWNER)["entries"], [])
+
+    def test_two_transfers_cannot_spend_the_same_regular_credits(self):
+        self.ledger.grant(OWNER, "fund", USER, 20_000)
+        barrier = Barrier(2)
+
+        def transfer(reference):
+            barrier.wait(timeout=5)
+            try:
+                return self.ledger.transfer(USER, reference, OTHER, 20_000)
+            except InsufficientCredits:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            self.assertEqual(sum(bool(result) for result in workers.map(transfer, ("a", "b"))), 1)
+        self.assertEqual(self.ledger.statement(OTHER)["available"], "20000")
+
+    def test_transfer_schema_upgrades_a_ledger_with_history_and_live_holds(self):
+        # Form a legacy database with the exact former operations constraint.
+        with self.ledger.connection(write=True) as db:
+            db.execute("DELETE FROM movements")
+            db.execute("DELETE FROM operations")
+            db.execute("DELETE FROM wallets")
+            db.execute("DELETE FROM treasury")
+            db.execute("DROP TABLE operations")
+            db.execute(OPERATIONS.replace(", 'transfer'", "", 1))
+        self.ledger.initialize(OWNER)
+        self.ledger.grant(OWNER, "fund", USER, 25_000)
+        self.ledger.reserve("gpu:charged", USER, 1, "GPU image")
+        self.ledger.settle("gpu:charged", USER)
+        self.ledger.reverse(OWNER, "gpu:charged")
+        self.ledger.reserve("gpu:pending", USER, 1, "GPU text")
+        before = self.ledger.statement(USER)
+        self.ledger.install_transfers()
+        self.ledger.install_transfers()
+        self.assertEqual(self.ledger.statement(USER), before)
+        with self.ledger.connection() as db:
+            self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
+        self.ledger.settle("gpu:pending", USER)
+        self.ledger.transfer(USER, "migrated", OTHER, 20_000)
+        self.assertEqual(self.ledger.statement(USER)["available"], "4999")
+
+    def test_transfer_gateway_uses_the_signed_sender_and_checks_active_recipient(self):
+        gateway = LedgerGateway(self.ledger, lambda target: target == OTHER, lambda *_: True,
+                                find_recipient=lambda name: OTHER if name == "other" else None, transfers=True)
+        member = SimpleNamespace(kind="registered", sub=USER, sid="session")
+        self.ledger.grant(OWNER, "fund", USER, 20_000)
+        self.assertEqual(gateway.dispatch(member, {"resource": "ledger", "operation": "recipient", "username": "Other"}),
+                         {"subject": OTHER})
+        transfer = {"resource": "ledger", "operation": "transfer", "reference": "id", "amount": "20000"}
+        with self.assertRaises(LedgerError):
+            gateway.dispatch(member, {**transfer, "target": OTHER, "sender": OWNER})
+        self.assertEqual(gateway.dispatch(member, {**transfer, "target": OWNER})["status"], "declined")
+        self.assertEqual(gateway.dispatch(member, {**transfer, "target": OTHER})["status"], "posted")
+        gateway.transfers = False
+        with self.assertRaises(LedgerError):
+            gateway.dispatch(member, {**transfer, "target": OTHER})
+        self.assertEqual(gateway.dispatch(member, {"resource": "ledger", "operation": "statement"})["entries"][0]["delta"], "-20000")
 
     def test_concurrent_reservations_cannot_spend_the_same_credit(self):
         self.ledger.grant(OWNER, "grant", USER, 1)

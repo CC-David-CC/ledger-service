@@ -1,6 +1,7 @@
 """The durable credit ledger. Only trusted server callers can post movements."""
 
 from contextlib import closing, contextmanager
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -12,9 +13,26 @@ import uuid
 SUPPLY = 9_000_000_000_000_000_000
 SIGNUP_AMOUNT = 10_000
 RENEWAL_PRICE = 200
+TRANSFER_MINIMUM = 20_000
 TREASURY = "treasury"
 SUBJECT = re.compile(r"user:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 REFERENCE = re.compile(r"[A-Za-z0-9:/._-]{1,180}")
+OPERATIONS = f"""CREATE TABLE operations (
+    seq INTEGER PRIMARY KEY,
+    reference TEXT NOT NULL UNIQUE,
+    subject TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('issue', 'grant', 'hold', 'reversal', 'retire', 'transfer')),
+    amount INTEGER NOT NULL CHECK (amount BETWEEN 0 AND {SUPPLY}),
+    description TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('held', 'posted', 'released')),
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    related TEXT UNIQUE REFERENCES operations(reference),
+    CHECK ((status = 'held' AND finished_at IS NULL)
+         OR (status != 'held' AND finished_at IS NOT NULL))
+) STRICT"""
+OPERATIONS_INDEX = "CREATE INDEX IF NOT EXISTS operations_subject ON operations(subject, seq)"
+DESTINATIONS_INDEX = "CREATE INDEX IF NOT EXISTS movement_destination ON movements(destination, operation)"
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS treasury (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -35,21 +53,8 @@ CREATE TABLE IF NOT EXISTS retired (
     subject TEXT PRIMARY KEY,
     retired_at INTEGER NOT NULL
 ) STRICT;
-CREATE TABLE IF NOT EXISTS operations (
-    seq INTEGER PRIMARY KEY,
-    reference TEXT NOT NULL UNIQUE,
-    subject TEXT,
-    kind TEXT NOT NULL CHECK (kind IN ('issue', 'grant', 'hold', 'reversal', 'retire')),
-    amount INTEGER NOT NULL CHECK (amount BETWEEN 0 AND {SUPPLY}),
-    description TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('held', 'posted', 'released')),
-    created_at INTEGER NOT NULL,
-    finished_at INTEGER,
-    related TEXT UNIQUE REFERENCES operations(reference),
-    CHECK ((status = 'held' AND finished_at IS NULL)
-         OR (status != 'held' AND finished_at IS NOT NULL))
-) STRICT;
-CREATE INDEX IF NOT EXISTS operations_subject ON operations(subject, seq);
+{OPERATIONS.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS ', 1)};
+{OPERATIONS_INDEX};
 CREATE TABLE IF NOT EXISTS movements (
     id INTEGER PRIMARY KEY,
     operation INTEGER NOT NULL REFERENCES operations(seq),
@@ -59,6 +64,7 @@ CREATE TABLE IF NOT EXISTS movements (
     CHECK (source IS NULL OR source <> destination)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS one_issuance ON movements((1)) WHERE source IS NULL;
+{DESTINATIONS_INDEX};
 CREATE TABLE IF NOT EXISTS allocations (
     operation INTEGER NOT NULL REFERENCES operations(seq),
     wallet TEXT NOT NULL REFERENCES wallets(id),
@@ -138,6 +144,27 @@ class Ledger:
         for statement in SCHEMA.split(";"):
             if statement.strip():
                 db.execute(statement)
+
+    def install_transfers(self):
+        """Expand the operation kinds without changing historical references or movements."""
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=8)) as db:
+            # SQLite requires foreign keys to be disabled before rebuilding a referenced table.
+            db.execute("PRAGMA foreign_keys=OFF")
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                schema, = db.execute("SELECT sql FROM sqlite_schema WHERE name='operations'").fetchone()
+                schema = schema.replace('CREATE TABLE "operations"', 'CREATE TABLE operations', 1)
+                if schema != OPERATIONS:
+                    if schema != OPERATIONS.replace(", 'transfer'", "", 1):
+                        raise LedgerError("Unknown ledger operation schema.")
+                    db.execute(OPERATIONS.replace('CREATE TABLE operations', 'CREATE TABLE operations_new', 1))
+                    db.execute("INSERT INTO operations_new SELECT * FROM operations")
+                    db.execute("DROP TABLE operations")
+                    db.execute("ALTER TABLE operations_new RENAME TO operations")
+                    if db.execute("PRAGMA foreign_key_check").fetchone():
+                        raise LedgerError("Ledger references did not survive migration.")
+                db.execute(OPERATIONS_INDEX)
+                db.execute(DESTINATIONS_INDEX)
 
     def _verified_issuance(self, db):
         issue = self._find(db, "treasury:issuance")
@@ -255,6 +282,35 @@ class Ledger:
             self._move(db, op["seq"], TREASURY, destination, amount)
             return self._result(op)
 
+    def transfer(self, sender, reference, recipient, amount, *, recipient_active=True):
+        sender, recipient = account_subject(sender), account_subject(recipient)
+        amount = credit_amount(amount)
+        if amount < TRANSFER_MINIMUM:
+            raise LedgerError("The minimum transfer is 20,000 CC.")
+        if sender == recipient:
+            raise LedgerError("Choose a different account.")
+        ref = "transfer:" + sha256((sender + ":" + operation_reference(reference)).encode()).hexdigest()
+        description = "Account transfer"
+        destination = "regular:" + recipient
+        with self.connection(write=True) as db:
+            if row := self._find(db, ref):
+                result = self._existing(row, sender, "transfer", amount, description)
+                if not db.execute("SELECT 1 FROM movements WHERE operation=? AND destination=?",
+                                  (row["seq"], destination)).fetchone():
+                    raise LedgerError("This transfer reference already has a different recipient.")
+                return result
+            if not recipient_active:
+                raise LedgerError("That credit account is unavailable.")
+            self._require_active(db, sender)
+            self._require_active(db, recipient)
+            self._wallet(db, recipient, "regular")
+            op = self._create(db, ref, sender, "transfer", amount, description)
+            try:
+                self._move(db, op["seq"], "regular:" + sender, destination, amount)
+            except InsufficientCredits:
+                raise InsufficientCredits("Insufficient transferable credits.") from None
+            return self._result(op)
+
     def reserve(self, reference, subject, amount, description):
         ref = operation_reference(reference)
         subject = account_subject(subject)
@@ -363,7 +419,9 @@ class Ledger:
         settled = sum(row["balance"] for row in rows)
         held = sum(row["held"] for row in rows)
         trial = next((row["balance"] for row in rows if row["bucket"] == "trial"), 0)
-        return {"available": str(settled - held), "balance": str(settled), "held": str(held), "trial": str(trial)}
+        transferable = next((row["balance"] - row["held"] for row in rows if row["bucket"] == "regular"), 0)
+        return {"available": str(settled - held), "balance": str(settled), "held": str(held), "trial": str(trial),
+                "transferable": str(transferable)}
 
     def retire(self, subject):
         subject = account_subject(subject)
@@ -395,27 +453,33 @@ class Ledger:
             if treasury and not operator:
                 raise LedgerError("Treasury permission is required.")
             subject = None if treasury else actor
-            args = []
             if treasury:
-                visibility = "EXISTS (SELECT 1 FROM movements WHERE operation=o.seq)"
+                visibility = "EXISTS (SELECT 1 FROM movements WHERE operation=o.seq AND (source='treasury' OR destination='treasury'))"
                 delta = """coalesce((SELECT sum(CASE WHEN destination='treasury' THEN amount ELSE -amount END)
                                       FROM movements WHERE operation=o.seq),0)"""
             else:
-                visibility = "o.subject=?"
-                args.append(actor)
+                visibility = """o.seq IN (SELECT seq FROM operations WHERE subject=:actor UNION ALL
+                                SELECT m.operation FROM movements m JOIN operations t ON t.seq=m.operation
+                                WHERE m.destination=:wallet AND t.kind='transfer')"""
                 delta = """CASE o.kind WHEN 'grant' THEN o.amount WHEN 'reversal' THEN o.amount
-                           WHEN 'retire' THEN -o.amount WHEN 'hold' THEN
+                           WHEN 'retire' THEN -o.amount WHEN 'transfer' THEN
+                             CASE WHEN o.subject=:actor THEN -o.amount ELSE o.amount END WHEN 'hold' THEN
                              CASE WHEN o.status='posted' THEN -o.amount ELSE 0 END ELSE 0 END"""
             if before is not None:
-                visibility += " AND o.seq<?"
-                args.append(before)
+                visibility += " AND o.seq<:before"
             rows = db.execute(
-                f"SELECT o.*, {delta} AS delta FROM operations o WHERE {visibility} ORDER BY seq DESC LIMIT ?",
-                (*args, limit + 1),
+                f"SELECT o.*, {delta} AS delta FROM operations o WHERE {visibility} ORDER BY seq DESC LIMIT :limit",
+                {"actor": actor, "wallet": "regular:" + actor, "before": before, "limit": limit + 1},
             ).fetchall()
+            entries = []
+            for row in rows[:limit]:
+                entry = {**self._result(row), "delta": str(row["delta"])}
+                if row["kind"] == "transfer":
+                    entry["description"] = "Transfer sent" if row["delta"] < 0 else "Transfer received"
+                entries.append(entry)
             return {
                 **self._balances(db, subject),
                 "treasuryAllowed": operator,
-                "entries": [{**self._result(row), "delta": str(row["delta"])} for row in rows[:limit]],
+                "entries": entries,
                 "nextBefore": rows[limit - 1]["seq"] if len(rows) > limit else None,
             }
