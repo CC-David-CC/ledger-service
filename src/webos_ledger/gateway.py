@@ -1,0 +1,47 @@
+"""Dispatch signed WebOS operations to the ledger."""
+
+from .ledger import LedgerError, account_subject, credit_amount
+
+FIELDS = {
+    "statement": (set(), {"before", "limit", "treasury"}),
+    "grant": ({"reference", "target", "amount"}, set()),
+    "reverse": ({"reference"}, set()),
+}
+
+
+class LedgerGateway:
+    def __init__(self, ledger, active_subject, account_timing=None):
+        self.ledger = ledger
+        self.active_subject = active_subject
+        self.account_timing = account_timing
+
+    def dispatch(self, principal, request):
+        if principal.kind != "registered" or not self.active_subject(principal.sub):
+            raise LedgerError("Sign in to use Ledger.")
+        op = request.get("operation")
+        if not isinstance(op, str) or op not in FIELDS:
+            raise LedgerError("Ledger operation unavailable.")
+        required, optional = FIELDS[op]
+        fields = set(request) - {"resource", "operation"}
+        if not required <= fields <= required | optional:
+            raise LedgerError("Invalid Ledger request.")
+        actor = principal.sub
+        if op == "statement":
+            statement = self.ledger.statement(
+                actor, treasury=request.get("treasury", False),
+                before=request.get("before"), limit=request.get("limit", 50),
+            )
+            if self.account_timing is not None and not request.get("treasury", False):
+                statement["accountTiming"] = self.account_timing(actor)
+            return statement
+        if not self.ledger.is_operator(actor):
+            raise LedgerError("Treasury permission is required.")
+        if op == "reverse":
+            return self.ledger.reverse(actor, request["reference"])
+        target = account_subject(request["target"])
+        if not self.active_subject(target):
+            raise LedgerError("That credit account is unavailable.")
+        amount = request["amount"]
+        if not isinstance(amount, str) or not 1 <= len(amount) <= 19 or not amount.isascii() or not amount.isdecimal():
+            raise LedgerError("Use a positive whole-credit amount.")
+        return self.ledger.grant(actor, request["reference"], target, credit_amount(int(amount)))
