@@ -1,0 +1,153 @@
+"""Import a private stopped ledger and reconcile its six original relations before commit."""
+
+import hashlib
+import json
+import re
+
+COLUMNS = {
+    "treasury": ("singleton", "operator"),
+    "wallets": ("id", "subject", "bucket", "balance", "held"),
+    "retired": ("subject", "retired_at"),
+    "operations": (
+        "seq",
+        "reference",
+        "subject",
+        "kind",
+        "amount",
+        "description",
+        "status",
+        "created_at",
+        "finished_at",
+        "related",
+    ),
+    "movements": ("id", "operation", "source", "destination", "amount"),
+    "allocations": ("operation", "wallet", "amount"),
+}
+SUPPLY = 9_000_000_000_000_000_000
+
+
+def ordered(rows):
+    return sorted(map(list, rows), key=lambda row: json.dumps(row, ensure_ascii=True, separators=(",", ":")))
+
+
+def capture_sqlite(db):
+    if (
+        db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+        or db.execute("PRAGMA foreign_key_check").fetchall()
+    ):
+        raise ValueError("Source ledger failed integrity checks")
+    names = {
+        name
+        for (name,) in db.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+        )
+    }
+    if names != set(COLUMNS):
+        raise ValueError("Unexpected ledger tables")
+    result = {}
+    for name, columns in COLUMNS.items():
+        if {row[1] for row in db.execute("PRAGMA table_info(" + name + ")")} != set(columns):
+            raise ValueError("Unexpected source columns in " + name)
+        result[name] = ordered(db.execute("SELECT " + ",".join(columns) + " FROM " + name))
+    return result
+
+
+def capture_postgres(db):
+    return {
+        name: ordered(db.execute("SELECT " + ",".join(columns) + " FROM webos_ledger." + name))
+        for name, columns in COLUMNS.items()
+    }
+
+
+def apply(db, source, *, origin, thumbprint):
+    from psycopg import sql
+
+    db.execute("SELECT pg_advisory_xact_lock(4833,1)")
+    if db.execute("SELECT origin,key_thumbprint FROM webos_identity.authority").fetchall() != [
+        (origin, thumbprint)
+    ]:
+        raise ValueError("Issuer binding differs")
+    if set(source) != set(COLUMNS):
+        raise ValueError("Incomplete ledger snapshot")
+    digest = hashlib.sha256(json.dumps(source, sort_keys=True, separators=(",", ":")).encode()).digest()
+    accepted = db.execute("SELECT source_digest FROM webos_ledger.legacy_import").fetchone()
+    if accepted:
+        if accepted[0] != digest:
+            raise ValueError("This ledger already accepted a different source")
+        return {"status": "already-imported"}
+    db.execute(
+        "LOCK TABLE webos_ledger.treasury,webos_ledger.wallet,webos_ledger.operations,webos_ledger.retired,"
+        "webos_ledger.movements,webos_ledger.allocations IN ACCESS EXCLUSIVE MODE"
+    )
+    if any(capture_postgres(db).values()):
+        raise ValueError("Expected a virgin ledger")
+    if len(source["treasury"]) != 1:
+        raise ValueError("One initialized treasury is required")
+    # A deleted account may still appear in the original book. Reserve its subject
+    # for history without creating a login, session, wallet grant or membership.
+    subjects = {
+        row[COLUMNS[name].index(column)]
+        for name, column in (
+            ("treasury", "operator"),
+            ("wallets", "subject"),
+            ("retired", "subject"),
+            ("operations", "subject"),
+        )
+        for row in source[name]
+    } - {None}
+    if not all(
+        re.fullmatch(r"user:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", subject) for subject in subjects
+    ):
+        raise ValueError("Invalid historical ledger subject")
+    added = db.execute(
+        "INSERT INTO webos_identity.subject SELECT subject FROM unnest(%s::text[]) s(subject) "
+        "ON CONFLICT DO NOTHING RETURNING subject",
+        (sorted(subjects),),
+    ).fetchall()
+    with db.cursor() as cur:
+        for name, columns in COLUMNS.items():
+            values = source[name]
+            table = name
+            identity = name in ("operations", "movements")
+            if name == "wallets":
+                table, columns = "wallet", columns[:3]
+                values = [row[:3] for row in values]
+            stmt = sql.SQL("INSERT INTO {} ({}) {} VALUES ({})").format(
+                sql.Identifier("webos_ledger", table),
+                sql.SQL(",").join(map(sql.Identifier, columns)),
+                sql.SQL("OVERRIDING SYSTEM VALUE" if identity else ""),
+                sql.SQL(",").join(sql.Placeholder() for _ in columns),
+            )
+            cur.executemany(stmt, values)
+            if identity:
+                next_id = max((row[0] for row in values), default=0) + 1
+                db.execute(
+                    sql.SQL("ALTER TABLE {} ALTER COLUMN {} RESTART WITH {}").format(
+                        sql.Identifier("webos_ledger", table),
+                        sql.Identifier(columns[0]),
+                        sql.Literal(next_id),
+                    )
+                )
+    db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    reconstructed = capture_postgres(db)
+    for name in COLUMNS:
+        if reconstructed[name] != source[name]:
+            raise ValueError("Reconstruction differs in " + name)
+    total, valid = db.execute(
+        "SELECT sum(balance),bool_and(held BETWEEN 0 AND balance) FROM webos_ledger.wallets"
+    ).fetchone()
+    (issuance,) = db.execute(
+        "SELECT count(*) FROM webos_ledger.movements m JOIN webos_ledger.operations o "
+        "ON o.seq=m.operation WHERE m.source IS NULL AND o.kind='issue' AND m.amount=o.amount"
+    ).fetchone()
+    if total != SUPPLY or not valid or issuance != 1:
+        raise ValueError("Treasury issuance, held funds or conserved supply differs")
+    db.execute("INSERT INTO webos_ledger.legacy_import(singleton,source_digest) VALUES(true,%s)", (digest,))
+    return {
+        "status": "verified",
+        "rows": {k: len(v) for k, v in source.items()},
+        "archivedSubjects": len(added),
+        "allSixRelationsReconstructed": True,
+        "fixedSupplyReconciled": True,
+        "heldAmountsReconciled": True,
+    }
