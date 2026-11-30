@@ -108,6 +108,9 @@ def apply(db, source, *, origin, thumbprint):
         "ON CONFLICT DO NOTHING RETURNING subject",
         (sorted(subjects),),
     ).fetchall()
+    # The account importer may have flushed all deferred constraints in this
+    # transaction. A ledger receipt precedes its movement and allocation rows.
+    db.execute("SET CONSTRAINTS ALL DEFERRED")
     with db.cursor() as cur:
         for name, columns in COLUMNS.items():
             values = source[name]
