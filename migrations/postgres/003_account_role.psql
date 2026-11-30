@@ -1,0 +1,4 @@
+BEGIN;
+GRANT USAGE ON SCHEMA webos_ledger TO :"ledger_role";
+GRANT EXECUTE ON FUNCTION webos_ledger.bound_authority(),webos_ledger.accepts_import(bytea),webos_ledger.account_command(text,uuid,jsonb,boolean) TO :"ledger_role";
+COMMIT;

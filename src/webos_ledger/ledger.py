@@ -78,6 +78,9 @@ class LedgerError(ValueError):
     """A ledger operation could not be applied."""
 
 
+class LedgerUnavailable(LedgerError):
+    """The outcome needs a retry with the original reference."""
+
 class InsufficientCredits(LedgerError):
     """A definite insufficient-balance decision."""
 

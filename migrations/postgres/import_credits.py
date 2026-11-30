@@ -59,6 +59,10 @@ def capture_postgres(db):
     }
 
 
+def snapshot_digest(source):
+    return hashlib.sha256(json.dumps(source, sort_keys=True, separators=(",", ":")).encode()).digest()
+
+
 def apply(db, source, *, origin, thumbprint):
     from psycopg import sql
 
@@ -69,7 +73,7 @@ def apply(db, source, *, origin, thumbprint):
         raise ValueError("Issuer binding differs")
     if set(source) != set(COLUMNS):
         raise ValueError("Incomplete ledger snapshot")
-    digest = hashlib.sha256(json.dumps(source, sort_keys=True, separators=(",", ":")).encode()).digest()
+    digest = snapshot_digest(source)
     accepted = db.execute("SELECT source_digest FROM webos_ledger.legacy_import").fetchone()
     if accepted:
         if accepted[0] != digest:
@@ -119,16 +123,14 @@ def apply(db, source, *, origin, thumbprint):
                 sql.SQL(",").join(sql.Placeholder() for _ in columns),
             )
             cur.executemany(stmt, values)
-            if identity:
-                next_id = max((row[0] for row in values), default=0) + 1
-                db.execute(
-                    sql.SQL("ALTER TABLE {} ALTER COLUMN {} RESTART WITH {}").format(
-                        sql.Identifier("webos_ledger", table),
-                        sql.Identifier(columns[0]),
-                        sql.Literal(next_id),
-                    )
-                )
     db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    for table in ("operations", "movements"):
+        next_id = max((row[0] for row in source[table]), default=0) + 1
+        db.execute(
+            sql.SQL("ALTER TABLE {} ALTER COLUMN {} RESTART WITH {}").format(
+                sql.Identifier("webos_ledger", table), sql.Identifier(COLUMNS[table][0]), sql.Literal(next_id)
+            )
+        )
     reconstructed = capture_postgres(db)
     for name in COLUMNS:
         if reconstructed[name] != source[name]:
