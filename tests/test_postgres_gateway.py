@@ -143,6 +143,6 @@ class PostgresGatewayTests(unittest.TestCase):
                 SELECT has_function_privilege('webos_ledger.account_command(text,uuid,jsonb,boolean)','EXECUTE'),
                        has_function_privilege('webos_ledger.reserve_charge(text,text,bigint,text)','EXECUTE'),
                        has_table_privilege('webos_ledger.movements','INSERT'),
-                       has_table_privilege('webos_identity.account','SELECT')
+                       has_schema_privilege('webos_identity','USAGE')
             """).fetchone()
         self.assertEqual(allowed, (False, False, False, False))
