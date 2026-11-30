@@ -18,3 +18,12 @@ Run the importer on the server inside a transaction owned by the migration opera
 Run `migrate_credits.py rehearse` and then `migrate_credits.py commit` against the stopped volume with `--state-root`, `--issuer-dir` and `--migration-service`. Preserve the private source checkpoint. On the paired gateway volume run `activate_gateway.py --state-root ROOT --issuer-dir ISSUER --ledger-service SERVICE`. It checks the original digest and issuer binding, archives the SQLite directory and atomically records PostgreSQL in the private gateway marker. Restart with `--postgres-ledger-service SERVICE` and the existing Ledger feature flags. Treasury and customer statements, recipient lookup, grants, transfers and reversals use that service. Background compute charges and credit renewal still require their worker migration.
 
 Migration 004 checks the combination of operation, movement and wallet. Each settled hold charges its original allocation. A reversal pays those exact wallets back. A released or pending hold cannot post a movement. The database defers these checks to transaction end so a command can insert its receipt and movement together.
+
+The paid compute queue uses a dedicated database login. Apply
+`005_compute_charges.sql` as the schema owner, then run `006_compute_role.psql`
+with the psql variable `compute_role` naming that login. The worker can read
+available credits and reconcile one-credit image or text requests using the
+queue's existing UUIDs. Reserve allocates trial credits first. Settlement posts
+those allocations to the treasury. Release frees them. Retrying a completed
+transition returns its original receipt. The foreground Ledger service and the
+compute worker require separate connection profiles to the same database.

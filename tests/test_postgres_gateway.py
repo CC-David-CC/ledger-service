@@ -5,6 +5,7 @@ import os
 import secrets
 import threading
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,12 +13,10 @@ from types import SimpleNamespace
 
 @unittest.skipUnless(os.getenv("WEBOS_TEST_LEDGER_SERVICE"), "requires the synthetic PostgreSQL ledger")
 class PostgresGatewayTests(unittest.TestCase):
-    def test_concurrent_transfers_and_revoked_actor(self):
-        import psycopg
+    def setUp(self):
         from cryptography.hazmat.primitives.asymmetric import ec
         from webos_accounts import Config, jose
         from webos_accounts.postgres import PostgresAccountsService
-        from webos_ledger import LedgerError
         from webos_ledger.postgres import PostgresLedgerGateway
 
         origin = os.environ["WEBOS_TEST_ORIGIN"]
@@ -31,7 +30,8 @@ class PostgresGatewayTests(unittest.TestCase):
             pg_service=os.environ["WEBOS_TEST_DIRECTORY_SERVICE"],
         )
         gateway = PostgresLedgerGateway(
-            os.environ["WEBOS_TEST_LEDGER_SERVICE"], origin, jose.thumbprint(issuer.jwk), transfers=True
+            os.environ["WEBOS_TEST_LEDGER_SERVICE"], origin, jose.thumbprint(issuer.jwk), transfers=True,
+            compute_service=os.environ.get("WEBOS_TEST_COMPUTE_SERVICE"),
         )
 
         def identify(name, password, operation):
@@ -51,7 +51,15 @@ class PostgresGatewayTests(unittest.TestCase):
         def identity():
             return identify("qalgr" + secrets.token_hex(6), secrets.token_urlsafe(18), "register")
 
-        sender, first, second = identity(), identity(), identity()
+        self.operator, self.identity, self.request = operator, identity, request
+        self.worker = gateway.ledger
+
+    def test_concurrent_transfers_and_revoked_actor(self):
+        import psycopg
+        from webos_ledger import LedgerError
+
+        operator, request = self.operator, self.request
+        sender, first, second = self.identity(), self.identity(), self.identity()
         reference = secrets.token_hex(16)
         request(operator, "grant", target=sender.sub, amount="30000", reference=reference)
         gates = threading.Barrier(2)
@@ -86,3 +94,55 @@ class PostgresGatewayTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(LedgerError, "Sign in"):
             request(sender, "statement")
+
+
+    @unittest.skipUnless(os.getenv("WEBOS_TEST_COMPUTE_SERVICE"), "requires a separate worker login")
+    def test_competing_compute_holds_and_reconciliation(self):
+        import psycopg
+        from webos_ledger import InsufficientCredits, LedgerError, RetiredAccount
+
+        actor, other = self.identity(), self.identity()
+        labels = ("GPU image request", "GPU LLM request")
+        references = ["gpu:" + str(uuid.uuid4()) for _ in range(2)]
+        self.request(self.operator, "grant", target=actor.sub, amount="1", reference=str(uuid.uuid4()))
+        start = threading.Barrier(2)
+
+        def reserve(reference):
+            start.wait(timeout=5)
+            try:
+                return self.worker.reserve(reference, actor.sub, 1, labels[0])
+            except InsufficientCredits:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            accepted = [receipt for receipt in pool.map(reserve, references) if receipt]
+        self.assertEqual(len(accepted), 1)
+        reference = accepted[0]["reference"]
+        unused = next(ref for ref in references if ref != reference)
+        self.assertEqual(self.worker.reserve(reference, actor.sub, 1, labels[0]), accepted[0])
+        for subject, price, label in [(other.sub, 1, labels[0]), (actor.sub, 2, labels[0]), (actor.sub, 1, labels[1])]:
+            with self.assertRaises(LedgerError):
+                self.worker.reserve(reference, subject, price, label)
+        with self.assertRaises(LedgerError):
+            self.worker.release(reference, other.sub)
+        with self.assertRaises(LedgerError):
+            self.worker.settle("renewal:" + actor.sub + ":1", actor.sub)
+        with psycopg.connect(service=os.environ["WEBOS_TEST_MANAGEMENT_SERVICE"]) as db:
+            db.execute("UPDATE webos_identity.account SET disabled=true,generation=generation+1 WHERE subject=%s", (actor.sub,))
+        with self.assertRaises(RetiredAccount):
+            self.worker.reserve(unused, actor.sub, 1, labels[0])
+        closed = self.worker.release(reference, actor.sub)
+        self.assertEqual(closed["status"], "released")
+        self.assertEqual(self.worker.release(reference, actor.sub), closed)
+        with self.assertRaises(LedgerError):
+            self.worker.settle(reference, actor.sub)
+        self.assertEqual(self.worker.statement(actor.sub)["available"], "1")
+        worker_service = os.environ["WEBOS_TEST_COMPUTE_SERVICE"]
+        with psycopg.connect(service=worker_service) as db:
+            allowed = db.execute("""
+                SELECT has_function_privilege('webos_ledger.account_command(text,uuid,jsonb,boolean)','EXECUTE'),
+                       has_function_privilege('webos_ledger.reserve_charge(text,text,bigint,text)','EXECUTE'),
+                       has_table_privilege('webos_ledger.movements','INSERT'),
+                       has_table_privilege('webos_identity.account','SELECT')
+            """).fetchone()
+        self.assertEqual(allowed, (False, False, False, False))

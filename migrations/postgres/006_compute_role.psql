@@ -1,0 +1,5 @@
+BEGIN;
+GRANT USAGE ON SCHEMA webos_ledger TO :"compute_role";
+GRANT EXECUTE ON FUNCTION webos_ledger.bound_authority(),webos_ledger.compute_available(text),
+    webos_ledger.compute_charge(text,uuid,text,bigint,text) TO :"compute_role";
+COMMIT;
