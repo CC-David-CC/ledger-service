@@ -119,6 +119,8 @@ class PostgresLedgerGateway(_BoundLedger):
                     "SELECT webos_ledger.account_command(%s,%s,%s,%s)",
                     (principal.sub, sid, Jsonb(request), self.transfers),
                 ).fetchone()
+                if self.account_timing and request.get("operation") == "statement" and not request.get("treasury", False):
+                    value["accountTiming"] = self.account_timing(principal.sub, available=int(value["available"]))
                 return value
         except psycopg.Error as error:
             if error.sqlstate in ("P4801", "P4802"):

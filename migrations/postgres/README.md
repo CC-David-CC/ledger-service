@@ -27,3 +27,10 @@ queue's existing UUIDs. Reserve allocates trial credits first. Settlement posts
 those allocations to the treasury. Release frees them. Retrying a completed
 transition returns its original receipt. The foreground Ledger service and the
 compute worker require separate connection profiles to the same database.
+
+Accounts can call the schema-owner routines in `007_account_lifetime.sql` through
+its scoped policy functions. The signup reference identifies the single trial
+grant for an immutable subject. The renewal reference identifies one due period.
+On exhaustion, the retirement operation returns unused trial credits while
+preserving regular-wallet history. The existing allocation and movement relations
+retain their original candidate keys and reconstruct each decision's exact legs.
