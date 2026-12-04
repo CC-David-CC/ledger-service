@@ -100,8 +100,11 @@ class PostgresLedgerGateway(_BoundLedger):
         self.transfers = transfers
         self.ledger = None
         with self.connect() as db:
-            self.refills, = db.execute("""
-                SELECT coalesce(has_function_privilege(to_regprocedure('webos_ledger.refill_command(text,uuid,jsonb)'), 'EXECUTE'), false)
+            self.refills, self.intro_offers = db.execute("""
+                SELECT coalesce(has_function_privilege(to_regprocedure('webos_ledger.refill_command(text,uuid,jsonb)'), 'EXECUTE'), false),
+                    EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                      WHERE n.nspname='webos_credit' AND p.proname='publish_offer' AND p.pronargs=6
+                      AND has_schema_privilege(n.oid,'USAGE') AND has_function_privilege(p.oid,'EXECUTE'))
             """).fetchone()
         if compute_service:
             self.ledger = PostgresComputeLedger(compute_service, origin, thumbprint)
@@ -119,7 +122,27 @@ class PostgresLedgerGateway(_BoundLedger):
             raise LedgerError("Sign in to use Ledger.")
         try:
             with self.connect() as db:
-                if request.get("operation") in ("refill", "refill-receipt"):
+                if request.get("operation") == "resume-account":
+                    if (not self.intro_offers or request.get("resource") != "ledger" or request.get("price") != "200"
+                            or set(request) != {"resource", "operation", "due", "price"}
+                            or type(request["due"]) is not int or not 0 < request["due"] < 2**53):
+                        raise LedgerError("Review the 200 CC renewal for this period.")
+                    value, = db.execute("SELECT webos_credit.resume_account(%s,%s,%s,%s)",
+                                        (principal.sub, sid, request["due"], 200)).fetchone()
+                elif request.get("operation") == "publish-intro-offer":
+                    if (not self.intro_offers or request.get("resource") != "ledger"
+                            or set(request) != {"resource", "operation", "reference", "previous", "periods", "recoveryDays"}
+                            or type(request["periods"]) is not int or not 1 <= request["periods"] <= 51
+                            or type(request["recoveryDays"]) is not int or not 1 <= request["recoveryDays"] <= 2147483647):
+                        raise LedgerError("Invalid introductory terms.")
+                    try:
+                        reference = uuid.UUID(request["reference"])
+                        previous = None if request["previous"] is None else uuid.UUID(request["previous"])
+                    except (AttributeError, TypeError, ValueError):
+                        raise LedgerError("Invalid offer reference.") from None
+                    value, = db.execute("SELECT webos_credit.publish_offer(%s,%s,%s,%s,%s,%s)",
+                        (principal.sub, sid, reference, previous, request["periods"], request["recoveryDays"])).fetchone()
+                elif request.get("operation") in ("refill", "refill-receipt"):
                     if not self.refills:
                         raise LedgerError("Sponsored refills are unavailable.")
                     value, = db.execute("SELECT webos_ledger.refill_command(%s,%s,%s)",
@@ -129,8 +152,11 @@ class PostgresLedgerGateway(_BoundLedger):
                                         (principal.sub, sid, Jsonb(request), self.transfers)).fetchone()
                 if self.refills and request.get("operation") == "statement" and request.get("treasury") is True:
                     value["sponsoredRefills"] = True
+                if self.intro_offers and request.get("operation") == "statement" and request.get("treasury") is True:
+                    value["introOffer"], = db.execute("SELECT webos_credit.public_offer()").fetchone()
                 if self.account_timing and request.get("operation") == "statement" and not request.get("treasury", False):
-                    value["accountTiming"] = self.account_timing(principal.sub, available=int(value["available"]))
+                    renewal_funds = int(value["available"]) + int(value.get("protectedForRenewal", "0"))
+                    value["accountTiming"] = self.account_timing(principal.sub, available=renewal_funds)
                 return value
         except psycopg.Error as error:
             if error.sqlstate in ("P4803", "P4804"):
