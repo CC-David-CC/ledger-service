@@ -13,7 +13,7 @@ import uuid
 SUPPLY = 9_000_000_000_000_000_000
 SIGNUP_AMOUNT = 10_000
 RENEWAL_PRICE = 200
-TRANSFER_MINIMUM = 20_000
+TRANSFER_FEE = 10_000
 TREASURY = "treasury"
 SUBJECT = re.compile(r"user:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 REFERENCE = re.compile(r"[A-Za-z0-9:/._-]{1,180}")
@@ -285,23 +285,43 @@ class Ledger:
             self._move(db, op["seq"], TREASURY, destination, amount)
             return self._result(op)
 
-    def transfer(self, sender, reference, recipient, amount, *, recipient_active=True):
+    @staticmethod
+    def _transfer_reference(sender, reference):
+        return "transfer:" + sha256((sender + ":" + operation_reference(reference)).encode()).hexdigest()
+
+    def _transfer_receipt(self, db, row):
+        recipient, fee = db.execute(
+            """SELECT max(CASE WHEN w.bucket='regular' THEN w.subject END),
+                      sum(CASE WHEN w.bucket='treasury' THEN m.amount ELSE 0 END)
+               FROM movements m JOIN wallets w ON w.id=m.destination WHERE m.operation=?""",
+            (row["seq"],),
+        ).fetchone()
+        return {**self._result(row), "sender": row["subject"], "recipient": recipient,
+                "fee": str(fee), "totalDebit": str(row["amount"] + fee)}
+
+    def transfer_receipt(self, sender, reference):
+        ref = self._transfer_reference(account_subject(sender), reference)
+        with self.connection() as db:
+            row = self._find(db, ref)
+            return self._transfer_receipt(db, row) if row else {"status": "unposted"}
+
+    def transfer(self, sender, reference, recipient, amount, *, accepted_fee=None, recipient_active=True):
         sender, recipient = account_subject(sender), account_subject(recipient)
         amount = credit_amount(amount)
-        if amount < TRANSFER_MINIMUM:
-            raise LedgerError("The minimum transfer is 20,000 CC.")
         if sender == recipient:
             raise LedgerError("Choose a different account.")
-        ref = "transfer:" + sha256((sender + ":" + operation_reference(reference)).encode()).hexdigest()
+        ref = self._transfer_reference(sender, reference)
         description = "Account transfer"
         destination = "regular:" + recipient
         with self.connection(write=True) as db:
             if row := self._find(db, ref):
-                result = self._existing(row, sender, "transfer", amount, description)
-                if not db.execute("SELECT 1 FROM movements WHERE operation=? AND destination=?",
-                                  (row["seq"], destination)).fetchone():
+                self._existing(row, sender, "transfer", amount, description)
+                result = self._transfer_receipt(db, row)
+                if result["recipient"] != recipient:
                     raise LedgerError("This transfer reference already has a different recipient.")
                 return result
+            if accepted_fee != TRANSFER_FEE:
+                raise LedgerError("Review and confirm the current transfer fee.")
             if not recipient_active:
                 raise LedgerError("That credit account is unavailable.")
             self._require_active(db, sender)
@@ -310,9 +330,10 @@ class Ledger:
             op = self._create(db, ref, sender, "transfer", amount, description)
             try:
                 self._move(db, op["seq"], "regular:" + sender, destination, amount)
+                self._move(db, op["seq"], "regular:" + sender, TREASURY, TRANSFER_FEE)
             except InsufficientCredits:
                 raise InsufficientCredits("Insufficient transferable credits.") from None
-            return self._result(op)
+            return self._transfer_receipt(db, op)
 
     def reserve(self, reference, subject, amount, description):
         ref = operation_reference(reference)
@@ -459,7 +480,7 @@ class Ledger:
             if treasury:
                 visibility = "EXISTS (SELECT 1 FROM movements WHERE operation=o.seq AND (source='treasury' OR destination='treasury'))"
                 delta = """coalesce((SELECT sum(CASE WHEN destination='treasury' THEN amount ELSE -amount END)
-                                      FROM movements WHERE operation=o.seq),0)"""
+                                      FROM movements WHERE operation=o.seq AND (source='treasury' OR destination='treasury')),0)"""
             else:
                 visibility = """o.seq IN (SELECT seq FROM operations WHERE subject=:actor UNION ALL
                                 SELECT m.operation FROM movements m JOIN operations t ON t.seq=m.operation
@@ -478,7 +499,13 @@ class Ledger:
             for row in rows[:limit]:
                 entry = {**self._result(row), "delta": str(row["delta"])}
                 if row["kind"] == "transfer":
-                    entry["description"] = "Transfer sent" if row["delta"] < 0 else "Transfer received"
+                    entry.update(self._transfer_receipt(db, row))
+                    if treasury:
+                        entry["description"] = "Transfer fee received"
+                    elif row["subject"] == actor:
+                        entry.update(description="Transfer sent", delta="-" + entry["totalDebit"])
+                    else:
+                        entry["description"] = "Transfer received"
                 entries.append(entry)
             return {
                 **self._balances(db, subject),

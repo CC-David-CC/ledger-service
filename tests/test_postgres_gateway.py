@@ -61,18 +61,31 @@ class PostgresGatewayTests(unittest.TestCase):
         operator, request = self.operator, self.request
         sender, first, second = self.identity(), self.identity(), self.identity()
         reference = secrets.token_hex(16)
-        request(operator, "grant", target=sender.sub, amount="30000", reference=reference)
+        request(operator, "grant", target=sender.sub, amount="10001", reference=reference)
+        treasury_before = int(request(operator, "statement", treasury=True)["balance"])
+        quote = request(sender, "statement")
+        self.assertEqual((quote["transferMinimum"], quote["transferFee"]), ("1", "10000"))
+        self.assertEqual(request(sender, "transfer", target=first.sub, amount="1", reference=first.sid)["status"], "declined")
         gates = threading.Barrier(2)
 
         def transfer(recipient):
             gates.wait(timeout=5)
-            return request(sender, "transfer", target=recipient.sub, amount="20000", reference=recipient.sid)
+            return request(sender, "transfer", target=recipient.sub, amount="1", fee=quote["transferFee"], reference=recipient.sid)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(transfer, (first, second)))
         self.assertCountEqual([row["status"] for row in results], ["posted", "declined"])
-        self.assertEqual(request(sender, "statement")["balance"], "10000")
-        self.assertCountEqual([request(p, "statement")["balance"] for p in (first, second)], ["20000", "0"])
+        self.assertEqual(request(sender, "statement")["transferable"], "0")
+        self.assertCountEqual([request(p, "statement")["transferable"] for p in (first, second)], ["1", "0"])
+        receipt, = [row for row in results if row["status"] == "posted"]
+        winner = first if receipt["recipient"] == first.sub else second
+        self.assertEqual((receipt["amount"], receipt["fee"], receipt["totalDebit"]), ("1", "10000", "10001"))
+        self.assertEqual(request(sender, "transfer-receipt", reference=winner.sid), receipt)
+        self.assertEqual(request(sender, "transfer", target=winner.sub, amount="1", reference=winner.sid), receipt)
+        self.assertEqual(request(sender, "transfer", target=winner.sub, amount="2", fee="10000", reference=winner.sid)["status"], "declined")
+        treasury = request(operator, "statement", treasury=True)
+        self.assertEqual(int(treasury["balance"]), treasury_before + 10000)
+        self.assertEqual((treasury["entries"][0]["reference"], treasury["entries"][0]["delta"]), (receipt["reference"], "10000"))
         with self.assertRaises(LedgerError):
             request(
                 SimpleNamespace(kind="registered", sub=operator.sub, sid=sender.sid),

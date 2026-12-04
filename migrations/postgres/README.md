@@ -34,3 +34,5 @@ grant for an immutable subject. The renewal reference identifies one due period.
 On exhaustion, the retirement operation returns unused trial credits while
 preserving regular-wallet history. The existing allocation and movement relations
 retain their original candidate keys and reconstruct each decision's exact legs.
+
+Migration 008 records the fee accepted for each transfer. Existing payments receive a zero fee. A new payment has one regular-wallet principal movement and one movement to the Treasury, under the same locked operation. Deferred checks reconcile the amount, source, destination and fee at commit. The importer recovers accepted fees from a SQLite snapshot's actual Treasury movements. Install migration 008 before importing a snapshot with paid transfers.

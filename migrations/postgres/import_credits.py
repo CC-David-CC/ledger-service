@@ -126,6 +126,17 @@ def apply(db, source, *, origin, thumbprint):
                 sql.SQL(",").join(sql.Placeholder() for _ in columns),
             )
             cur.executemany(stmt, values)
+    transfer_ids = {op[0] for op in source["operations"] if op[3] == "transfer"}
+    if any(op in transfer_ids and destination == "treasury"
+           for _, op, _, destination, _ in source["movements"]):
+        if not db.execute("""
+                SELECT 1 FROM information_schema.columns WHERE table_schema='webos_ledger'
+                AND table_name='operations' AND column_name='transfer_fee'""").fetchone():
+            raise ValueError("Apply the transfer fee migration before importing fee-bearing payments")
+        db.execute("""
+            UPDATE webos_ledger.operations o SET transfer_fee=m.amount FROM webos_ledger.movements m
+            WHERE o.kind='transfer' AND m.operation=o.seq AND m.destination='treasury'
+        """)
     db.execute("SET CONSTRAINTS ALL IMMEDIATE")
     for table in ("operations", "movements"):
         next_id = max((row[0] for row in source[table]), default=0) + 1

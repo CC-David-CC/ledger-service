@@ -1,12 +1,13 @@
 """Dispatch signed WebOS operations to the ledger."""
 
-from .ledger import SUPPLY, TRANSFER_MINIMUM, LedgerError, account_subject, credit_amount
+from .ledger import SUPPLY, TRANSFER_FEE, LedgerError, account_subject, credit_amount
 
 FIELDS = {
     "statement": (set(), {"before", "limit", "treasury"}),
     "recipient": ({"username"}, set()),
     "grant": ({"reference", "target", "amount"}, set()),
-    "transfer": ({"reference", "target", "amount"}, set()),
+    "transfer": ({"reference", "target", "amount"}, {"fee"}),
+    "transfer-receipt": ({"reference"}, set()),
     "reverse": ({"reference"}, set()),
 }
 
@@ -47,15 +48,20 @@ class LedgerGateway:
             if request.get("treasury", False):
                 statement["totalSupply"] = str(SUPPLY)
             elif self.transfers:
-                statement["transferMinimum"] = str(TRANSFER_MINIMUM)
+                statement.update(transferMinimum="1", transferFee=str(TRANSFER_FEE))
             return statement
+        if op == "transfer-receipt":
+            return self.ledger.transfer_receipt(actor, request["reference"])
         if op == "transfer":
             if not self.transfers:
                 raise LedgerError("Account transfers are unavailable.")
             try:
                 target = account_subject(request["target"])
-                return self.ledger.transfer(actor, request["reference"], target, requested_amount(request["amount"]),
-                                            recipient_active=self.active_subject(target))
+                return self.ledger.transfer(
+                    actor, request["reference"], target, requested_amount(request["amount"]),
+                    accepted_fee=TRANSFER_FEE if request.get("fee") == str(TRANSFER_FEE) else None,
+                    recipient_active=self.active_subject(target),
+                )
             except LedgerError as error:
                 return {"status": "declined", "message": str(error)}
         if op == "recipient":
