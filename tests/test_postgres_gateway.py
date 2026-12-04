@@ -54,6 +54,40 @@ class PostgresGatewayTests(unittest.TestCase):
         self.operator, self.identity, self.request = operator, identity, request
         self.worker = gateway.ledger
 
+    def test_sponsored_refill_and_concurrent_retry(self):
+        from webos_ledger import LedgerError
+        owner, who, payee = self.operator, self.identity(), self.identity()
+        request = self.request
+        self.assertTrue(request(owner, "statement", treasury=True)["sponsoredRefills"])
+        ref = str(uuid.uuid4())
+        terms = dict(reference=ref, amount="10000", purpose="Next class", target=who.sub)
+        with self.assertRaises(LedgerError):
+            request(who, "refill", **terms)
+        with self.assertRaises(LedgerError):
+            request(who, "refill-receipt", reference=ref)
+        treasury_before = int(request(owner, "statement", treasury=True)["available"])
+        wait = threading.Barrier(2)
+        def refill(_):
+            wait.wait(timeout=5)
+            return request(owner, "refill", **terms)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            first, second = workers.map(refill, range(2))
+        self.assertEqual(first, second)
+        self.assertEqual(first, request(owner, "refill-receipt", reference=ref))
+        self.assertEqual((first["authorizedBy"], first["beneficiary"], first["bucket"], first["source"]),
+                         (owner.sub, who.sub, "trial", "treasury"))
+        self.assertEqual(int(request(owner, "statement", treasury=True)["available"]), treasury_before-10000)
+        for changes in [dict(target=payee.sub), dict(amount="1"), dict(purpose="Changed purpose")]:
+            with self.assertRaises(LedgerError):
+                request(owner, "refill", **(terms | changes))
+        request(owner, "refill", **(terms | {"reference":str(uuid.uuid4())}))
+        request(owner, "grant", reference=str(uuid.uuid4()), amount="1", target=who.sub)
+        current = request(who, "statement")
+        self.assertEqual((current["trial"], current["transferable"]), ("20000", "1"))
+        self.assertEqual(current["entries"][1]["purpose"], "Next class")
+        self.assertEqual(request(who, "transfer", reference=str(uuid.uuid4()), target=payee.sub, amount="1", fee="10000")["status"], "declined")
+        self.assertEqual(request(who, "statement")["balance"], "20001")
+
     def test_concurrent_transfers_and_revoked_actor(self):
         import psycopg
         from webos_ledger import LedgerError

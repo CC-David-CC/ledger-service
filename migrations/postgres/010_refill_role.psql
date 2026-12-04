@@ -1,0 +1,3 @@
+BEGIN;
+GRANT EXECUTE ON FUNCTION webos_ledger.refill_command(text,uuid,jsonb) TO :"ledger_role";
+COMMIT;

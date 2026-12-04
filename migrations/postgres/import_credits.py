@@ -24,6 +24,7 @@ COLUMNS = {
     "allocations": ("operation", "wallet", "amount"),
 }
 SUPPLY = 9_000_000_000_000_000_000
+REFILLS = {"sponsored_refill": ("operation", "authorized_by", "purpose")}
 
 
 def ordered(rows):
@@ -42,20 +43,24 @@ def capture_sqlite(db):
             "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"
         )
     }
-    if names != set(COLUMNS):
+    if names not in (set(COLUMNS), set(COLUMNS) | set(REFILLS)):
         raise ValueError("Unexpected ledger tables")
     result = {}
-    for name, columns in COLUMNS.items():
+    for name, columns in (COLUMNS | REFILLS).items():
+        if name not in names:
+            continue
         if {row[1] for row in db.execute("PRAGMA table_info(" + name + ")")} != set(columns):
             raise ValueError("Unexpected source columns in " + name)
-        result[name] = ordered(db.execute("SELECT " + ",".join(columns) + " FROM " + name))
+        rows = ordered(db.execute("SELECT " + ",".join(columns) + " FROM " + name))
+        if name not in REFILLS or rows:
+            result[name] = rows
     return result
 
 
-def capture_postgres(db):
+def capture_postgres(db, relations=None):
     return {
         name: ordered(db.execute("SELECT " + ",".join(columns) + " FROM webos_ledger." + name))
-        for name, columns in COLUMNS.items()
+        for name, columns in (COLUMNS if relations is None else relations).items()
     }
 
 
@@ -71,7 +76,8 @@ def apply(db, source, *, origin, thumbprint):
         (origin, thumbprint)
     ]:
         raise ValueError("Issuer binding differs")
-    if set(source) != set(COLUMNS):
+    relations = COLUMNS | REFILLS if "sponsored_refill" in source else COLUMNS
+    if set(source) != set(relations):
         raise ValueError("Incomplete ledger snapshot")
     digest = snapshot_digest(source)
     accepted = db.execute("SELECT source_digest FROM webos_ledger.legacy_import").fetchone()
@@ -83,7 +89,11 @@ def apply(db, source, *, origin, thumbprint):
         "LOCK TABLE webos_ledger.treasury,webos_ledger.wallet,webos_ledger.operations,webos_ledger.retired,"
         "webos_ledger.movements,webos_ledger.allocations IN ACCESS EXCLUSIVE MODE"
     )
-    if any(capture_postgres(db).values()):
+    if "sponsored_refill" in source:
+        if not db.execute("SELECT to_regclass('webos_ledger.sponsored_refill') IS NOT NULL").fetchone()[0]:
+            raise ValueError("Apply the sponsored refill migration before importing refill receipts")
+        db.execute("LOCK TABLE webos_ledger.sponsored_refill IN ACCESS EXCLUSIVE MODE")
+    if any(capture_postgres(db, relations).values()):
         raise ValueError("Expected a virgin ledger")
     if len(source["treasury"]) != 1:
         raise ValueError("One initialized treasury is required")
@@ -99,6 +109,7 @@ def apply(db, source, *, origin, thumbprint):
         )
         for row in source[name]
     } - {None}
+    subjects.update(row[1] for row in source.get("sponsored_refill", ()))
     if not all(
         re.fullmatch(r"user:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", subject) for subject in subjects
     ):
@@ -112,7 +123,7 @@ def apply(db, source, *, origin, thumbprint):
     # transaction. A ledger receipt precedes its movement and allocation rows.
     db.execute("SET CONSTRAINTS ALL DEFERRED")
     with db.cursor() as cur:
-        for name, columns in COLUMNS.items():
+        for name, columns in relations.items():
             values = source[name]
             table = name
             identity = name in ("operations", "movements")
@@ -138,6 +149,13 @@ def apply(db, source, *, origin, thumbprint):
             WHERE o.kind='transfer' AND m.operation=o.seq AND m.destination='treasury'
         """)
     db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    if "sponsored_refill" in source and db.execute("""
+        SELECT EXISTS(SELECT FROM webos_ledger.sponsored_refill r JOIN webos_ledger.operations o ON o.seq=r.operation
+           WHERE o.kind<>'grant' OR NOT starts_with(o.reference,'refill:') OR NOT EXISTS(
+             SELECT FROM webos_ledger.movements m WHERE m.operation=o.seq AND m.source='treasury'
+                AND m.destination='trial:'||o.subject AND m.amount=o.amount))
+    """).fetchone()[0]:
+        raise ValueError("A refill did not reconcile to its beneficiary's trial wallet")
     for table in ("operations", "movements"):
         next_id = max((row[0] for row in source[table]), default=0) + 1
         db.execute(
@@ -145,8 +163,8 @@ def apply(db, source, *, origin, thumbprint):
                 sql.Identifier("webos_ledger", table), sql.Identifier(COLUMNS[table][0]), sql.Literal(next_id)
             )
         )
-    reconstructed = capture_postgres(db)
-    for name in COLUMNS:
+    reconstructed = capture_postgres(db, relations)
+    for name in relations:
         if reconstructed[name] != source[name]:
             raise ValueError("Reconstruction differs in " + name)
     total, valid = db.execute(

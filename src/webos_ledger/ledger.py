@@ -33,6 +33,11 @@ OPERATIONS = f"""CREATE TABLE operations (
 ) STRICT"""
 OPERATIONS_INDEX = "CREATE INDEX IF NOT EXISTS operations_subject ON operations(subject, seq)"
 DESTINATIONS_INDEX = "CREATE INDEX IF NOT EXISTS movement_destination ON movements(destination, operation)"
+SPONSORED_REFILLS = """CREATE TABLE IF NOT EXISTS sponsored_refill (
+    operation INTEGER PRIMARY KEY REFERENCES operations(seq),
+    authorized_by TEXT NOT NULL,
+    purpose TEXT NOT NULL CHECK (length(trim(purpose)) BETWEEN 1 AND 160)
+) STRICT"""
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS treasury (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -71,6 +76,7 @@ CREATE TABLE IF NOT EXISTS allocations (
     amount INTEGER NOT NULL CHECK (amount BETWEEN 1 AND {SUPPLY}),
     PRIMARY KEY (operation, wallet)
 ) STRICT;
+{SPONSORED_REFILLS};
 """
 
 
@@ -271,18 +277,53 @@ class Ledger:
         reference = "grant:" + operation_reference(reference)
         return self._grant(reference, subject, amount, "Treasury grant", "regular", actor=actor)
 
-    def _grant(self, ref, subject, amount, description, bucket, *, actor=None):
+    def refill(self, actor, reference, subject, amount, purpose, *, recipient_active=True):
+        if not isinstance(purpose, str) or not purpose or purpose != purpose.strip():
+            raise LedgerError("Enter a refill purpose of up to 160 characters.")
+        return self._grant("refill:" + operation_reference(reference), subject, amount, "Sponsored refill",
+                           "trial", actor=account_subject(actor), purpose=description_text(purpose),
+                           recipient_active=recipient_active)
+
+    @staticmethod
+    def _refill_receipt(db, row):
+        detail = db.execute("SELECT authorized_by,purpose FROM sponsored_refill WHERE operation=?", (row["seq"],)).fetchone()
+        if detail is None:
+            raise LedgerUnavailable("The refill receipt could not be reconciled.")
+        return {**Ledger._result(row), "authorizedBy": detail["authorized_by"], "purpose": detail["purpose"],
+                "source": TREASURY, "beneficiary": row["subject"], "bucket": "trial"}
+
+    def refill_receipt(self, actor, reference):
+        ref = "refill:" + operation_reference(reference)
+        with self.connection() as db:
+            if not self._operator(db, account_subject(actor)):
+                raise LedgerError("Treasury permission is required.")
+            row = self._find(db, ref)
+            return self._refill_receipt(db, row) if row else {"status": "unposted"}
+
+    def _grant(self, ref, subject, amount, description, bucket, *, actor=None, purpose=None, recipient_active=True):
         subject = account_subject(subject)
         amount = credit_amount(amount)
         with self.connection(write=True) as db:
             if actor is not None and not self._operator(db, actor):
                 raise LedgerError("Treasury permission is required.")
             if row := self._find(db, ref):
-                return self._existing(row, subject, "grant", amount, description)
+                receipt = self._existing(row, subject, "grant", amount, description)
+                if purpose is not None:
+                    receipt = self._refill_receipt(db, row)
+                    if (receipt["authorizedBy"], receipt["purpose"]) != (actor, purpose):
+                        raise LedgerError("This refill reference already describes different work.")
+                return receipt
+            if not recipient_active:
+                raise LedgerError("That credit account is unavailable.")
             self._require_active(db, subject)
             destination = self._wallet(db, subject, bucket)
             op = self._create(db, ref, subject, "grant", amount, description)
             self._move(db, op["seq"], TREASURY, destination, amount)
+            if purpose is not None:
+                # Earlier SQLite stores gain this relation at their first refill.
+                db.execute(SPONSORED_REFILLS)
+                db.execute("INSERT INTO sponsored_refill VALUES (?,?,?)", (op["seq"], actor, purpose))
+                return self._refill_receipt(db, op)
             return self._result(op)
 
     @staticmethod
@@ -506,6 +547,8 @@ class Ledger:
                         entry.update(description="Transfer sent", delta="-" + entry["totalDebit"])
                     else:
                         entry["description"] = "Transfer received"
+                elif row["kind"] == "grant" and row["reference"].startswith("refill:"):
+                    entry.update(self._refill_receipt(db, row))
                 entries.append(entry)
             return {
                 **self._balances(db, subject),

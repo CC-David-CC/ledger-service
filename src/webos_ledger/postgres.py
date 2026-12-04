@@ -99,6 +99,10 @@ class PostgresLedgerGateway(_BoundLedger):
         super().__init__(service, origin, thumbprint)
         self.transfers = transfers
         self.ledger = None
+        with self.connect() as db:
+            self.refills, = db.execute("""
+                SELECT coalesce(has_function_privilege(to_regprocedure('webos_ledger.refill_command(text,uuid,jsonb)'), 'EXECUTE'), false)
+            """).fetchone()
         if compute_service:
             self.ledger = PostgresComputeLedger(compute_service, origin, thumbprint)
             if self.ledger.database != self.database:
@@ -115,14 +119,23 @@ class PostgresLedgerGateway(_BoundLedger):
             raise LedgerError("Sign in to use Ledger.")
         try:
             with self.connect() as db:
-                (value,) = db.execute(
-                    "SELECT webos_ledger.account_command(%s,%s,%s,%s)",
-                    (principal.sub, sid, Jsonb(request), self.transfers),
-                ).fetchone()
+                if request.get("operation") in ("refill", "refill-receipt"):
+                    if not self.refills:
+                        raise LedgerError("Sponsored refills are unavailable.")
+                    value, = db.execute("SELECT webos_ledger.refill_command(%s,%s,%s)",
+                                        (principal.sub, sid, Jsonb(request))).fetchone()
+                else:
+                    value, = db.execute("SELECT webos_ledger.account_command(%s,%s,%s,%s)",
+                                        (principal.sub, sid, Jsonb(request), self.transfers)).fetchone()
+                if self.refills and request.get("operation") == "statement" and request.get("treasury") is True:
+                    value["sponsoredRefills"] = True
                 if self.account_timing and request.get("operation") == "statement" and not request.get("treasury", False):
                     value["accountTiming"] = self.account_timing(principal.sub, available=int(value["available"]))
                 return value
         except psycopg.Error as error:
+            if error.sqlstate in ("P4803", "P4804"):
+                kind = InsufficientCredits if error.sqlstate == "P4803" else RetiredAccount
+                raise kind(error.diag.message_primary) from None
             if error.sqlstate in ("P4801", "P4802"):
                 message = error.diag.message_primary
                 if request.get("operation") == "transfer" and error.sqlstate == "P4802":

@@ -6,6 +6,8 @@ FIELDS = {
     "statement": (set(), {"before", "limit", "treasury"}),
     "recipient": ({"username"}, set()),
     "grant": ({"reference", "target", "amount"}, set()),
+    "refill": ({"reference", "target", "amount", "purpose"}, set()),
+    "refill-receipt": ({"reference"}, set()),
     "transfer": ({"reference", "target", "amount"}, {"fee"}),
     "transfer-receipt": ({"reference"}, set()),
     "reverse": ({"reference"}, set()),
@@ -47,6 +49,7 @@ class LedgerGateway:
                 statement["accountTiming"] = self.account_timing(actor, available=int(statement["available"]))
             if request.get("treasury", False):
                 statement["totalSupply"] = str(SUPPLY)
+                statement["sponsoredRefills"] = True
             elif self.transfers:
                 statement.update(transferMinimum="1", transferFee=str(TRANSFER_FEE))
             return statement
@@ -78,7 +81,12 @@ class LedgerGateway:
             raise LedgerError("Treasury permission is required.")
         if op == "reverse":
             return self.ledger.reverse(actor, request["reference"])
+        if op == "refill-receipt":
+            return self.ledger.refill_receipt(actor, request["reference"])
         target = account_subject(request["target"])
+        if op == "refill":
+            return self.ledger.refill(actor, request["reference"], target, requested_amount(request["amount"]),
+                                     request["purpose"], recipient_active=self.active_subject(target))
         if not self.active_subject(target):
             raise LedgerError("That credit account is unavailable.")
         return self.ledger.grant(actor, request["reference"], target, requested_amount(request["amount"]))

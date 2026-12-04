@@ -43,6 +43,26 @@ class LedgerTest(unittest.TestCase):
         self.ledger.settle("full-balance", USER)
         self.assertEqual(self.ledger.statement(OWNER, treasury=True)["available"], "9000000000000000000")
 
+    def test_sponsored_refill_retries_and_stays_in_trial(self):
+        self.ledger.signup(USER)
+        self.ledger.grant(OWNER, "one-earned", USER, 1)
+        receipt = self.ledger.refill(OWNER, "class-two", USER, 10000, "Next class")
+        self.assertEqual(self.ledger.refill(OWNER, "class-two", USER, 10000, "Next class", recipient_active=False), receipt)
+        self.assertEqual(Ledger(self.directory).refill_receipt(OWNER, "class-two"), receipt)
+        for who, target, amount, purpose in [(USER, USER, 10000, "Next class"), (OWNER, OTHER, 10000, "Next class"),
+                                            (OWNER, USER, 9999, "Next class"), (OWNER, USER, 10000, "New purpose")]:
+            with self.assertRaises(LedgerError):
+                self.ledger.refill(who, "class-two", target, amount, purpose)
+        self.assertEqual((receipt["authorizedBy"], receipt["beneficiary"], receipt["bucket"], receipt["source"]),
+                         (OWNER, USER, "trial", "treasury"))
+        self.assertEqual(self.ledger.statement(USER)["trial"], "20000")
+        self.assertEqual(self.ledger.statement(USER)["transferable"], "1")
+        with self.assertRaises(InsufficientCredits):
+            self.ledger.transfer(USER, "pool", OTHER, 1, accepted_fee=10000)
+        self.assertEqual(self.ledger.statement(USER)["entries"][0]["purpose"], "Next class")
+        self.ledger.refill(OWNER, "class-three", USER, 10000, "Next class")
+        self.assertEqual(self.ledger.statement(USER)["trial"], "30000")
+
     def test_treasury_permission_and_reference_binding(self):
         with self.assertRaises(LedgerError):
             self.ledger.grant(USER, "ref", USER, 1)
