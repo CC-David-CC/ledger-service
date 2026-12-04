@@ -7,6 +7,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from .ledger import InsufficientCredits, LedgerError, LedgerUnavailable, RetiredAccount
+from . import party_wallets
 
 
 class _BoundLedger:
@@ -100,10 +101,13 @@ class PostgresLedgerGateway(_BoundLedger):
         self.transfers = transfers
         self.ledger = None
         with self.connect() as db:
-            self.refills, self.intro_offers = db.execute("""
+            self.refills, self.intro_offers, self.party_wallets = db.execute("""
                 SELECT coalesce(has_function_privilege(to_regprocedure('webos_ledger.refill_command(text,uuid,jsonb)'), 'EXECUTE'), false),
                     EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
                       WHERE n.nspname='webos_credit' AND p.proname='publish_offer' AND p.pronargs=6
+                      AND has_schema_privilege(n.oid,'USAGE') AND has_function_privilege(p.oid,'EXECUTE')),
+                    EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                      WHERE n.nspname='webos_business' AND p.proname='wallet_command' AND p.pronargs=4
                       AND has_schema_privilege(n.oid,'USAGE') AND has_function_privilege(p.oid,'EXECUTE'))
             """).fetchone()
         if compute_service:
@@ -122,7 +126,14 @@ class PostgresLedgerGateway(_BoundLedger):
             raise LedgerError("Sign in to use Ledger.")
         try:
             with self.connect() as db:
-                if request.get("operation") == "resume-account":
+                op = request.get("operation")
+                if isinstance(op, str) and op in party_wallets.REQUIRED:
+                    if not self.party_wallets:
+                        raise LedgerError("Organization wallets are unavailable.")
+                    party_wallets.validate(request)
+                    value, = db.execute("SELECT webos_business.wallet_command(%s,%s,%s,%s)",
+                                        (principal.sub, sid, Jsonb(request), self.transfers)).fetchone()
+                elif op == "resume-account":
                     if (not self.intro_offers or request.get("resource") != "ledger" or request.get("price") != "200"
                             or set(request) != {"resource", "operation", "due", "price"}
                             or type(request["due"]) is not int or not 0 < request["due"] < 2**53):
@@ -150,6 +161,8 @@ class PostgresLedgerGateway(_BoundLedger):
                 else:
                     value, = db.execute("SELECT webos_ledger.account_command(%s,%s,%s,%s)",
                                         (principal.sub, sid, Jsonb(request), self.transfers)).fetchone()
+                if self.party_wallets and op == "statement" and not request.get("treasury", False):
+                    value["organizationWallets"] = True
                 if self.refills and request.get("operation") == "statement" and request.get("treasury") is True:
                     value["sponsoredRefills"] = True
                 if self.intro_offers and request.get("operation") == "statement" and request.get("treasury") is True:
@@ -159,6 +172,12 @@ class PostgresLedgerGateway(_BoundLedger):
                     value["accountTiming"] = self.account_timing(principal.sub, available=renewal_funds)
                 return value
         except psycopg.Error as error:
+            if isinstance(request.get("operation"), str) and request["operation"] in party_wallets.REQUIRED:
+                if error.sqlstate in ("WB409", "WB422", "42501"):
+                    status = {"WB409": 409, "WB422": 422, "42501": 403}[error.sqlstate]
+                    raise party_wallets.PartyWalletError(status, error.diag.message_primary) from None
+                if error.sqlstate == "23505":
+                    raise party_wallets.PartyWalletError(409, "This reference belongs to a different action.") from None
             if error.sqlstate in ("P4803", "P4804"):
                 kind = InsufficientCredits if error.sqlstate == "P4803" else RetiredAccount
                 raise kind(error.diag.message_primary) from None

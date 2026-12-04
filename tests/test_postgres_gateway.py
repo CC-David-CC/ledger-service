@@ -36,9 +36,12 @@ class PostgresGatewayTests(unittest.TestCase):
 
         def identify(name, password, operation):
             key = jose.public_jwk(ec.generate_private_key(ec.SECP256R1()))
-            session = issuer.enter(
-                dict(operation=operation, username=name, password=password), key, "/api/v1/auth"
-            )
+            fields = dict(operation=operation, username=name, password=password)
+            if operation == "register" and gateway.intro_offers:
+                offer = request(operator, "statement", treasury=True).get("introOffer")
+                if offer:
+                    fields["signupOffer"] = offer["id"]
+            session = issuer.enter(fields, key, "/api/v1/auth")
             identity = session["identity"]
             return SimpleNamespace(kind=identity["kind"], sub=identity["sub"], sid=identity["sid"])
 
