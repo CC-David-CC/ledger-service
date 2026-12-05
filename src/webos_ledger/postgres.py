@@ -135,11 +135,25 @@ class PostgresLedgerGateway(_BoundLedger):
                                         (principal.sub, sid, Jsonb(request), self.transfers)).fetchone()
                 elif op == "resume-account":
                     if (not self.intro_offers or request.get("resource") != "ledger" or request.get("price") != "200"
-                            or set(request) != {"resource", "operation", "due", "price"}
+                            or set(request) - {"sponsorship"} != {"resource", "operation", "due", "price"}
                             or type(request["due"]) is not int or not 0 < request["due"] < 2**53):
                         raise LedgerError("Review the 200 CC renewal for this period.")
-                    value, = db.execute("SELECT webos_credit.resume_account(%s,%s,%s,%s)",
-                                        (principal.sub, sid, request["due"], 200)).fetchone()
+                    if "sponsorship" in request:
+                        try:
+                            sponsorship = uuid.UUID(request["sponsorship"])
+                        except (AttributeError, TypeError, ValueError):
+                            raise LedgerError("Review the current renewal payer before confirming.") from None
+                        supported, = db.execute("""
+                            SELECT coalesce(has_function_privilege(
+                                to_regprocedure('webos_credit.resume_account(text,uuid,bigint,integer,uuid)'), 'EXECUTE'), false)
+                        """).fetchone()
+                        if not supported:
+                            raise LedgerError("Sponsored renewals are unavailable.")
+                        value, = db.execute("SELECT webos_credit.resume_account(%s,%s,%s,%s,%s)",
+                                            (principal.sub, sid, request["due"], 200, sponsorship)).fetchone()
+                    else:
+                        value, = db.execute("SELECT webos_credit.resume_account(%s,%s,%s,%s)",
+                                            (principal.sub, sid, request["due"], 200)).fetchone()
                 elif request.get("operation") == "publish-intro-offer":
                     if (not self.intro_offers or request.get("resource") != "ledger"
                             or set(request) != {"resource", "operation", "reference", "previous", "periods", "recoveryDays"}
@@ -168,7 +182,9 @@ class PostgresLedgerGateway(_BoundLedger):
                 if self.intro_offers and request.get("operation") == "statement" and request.get("treasury") is True:
                     value["introOffer"], = db.execute("SELECT webos_credit.public_offer()").fetchone()
                 if self.account_timing and request.get("operation") == "statement" and not request.get("treasury", False):
-                    renewal_funds = int(value["available"]) + int(value.get("protectedForRenewal", "0"))
+                    renewal_funds = None
+                    if "renewalSponsor" not in value:
+                        renewal_funds = int(value["available"]) + int(value.get("protectedForRenewal", "0"))
                     value["accountTiming"] = self.account_timing(principal.sub, available=renewal_funds)
                 return value
         except psycopg.Error as error:
