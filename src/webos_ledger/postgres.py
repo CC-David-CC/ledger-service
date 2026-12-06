@@ -101,14 +101,16 @@ class PostgresLedgerGateway(_BoundLedger):
         self.transfers = transfers
         self.ledger = None
         with self.connect() as db:
-            self.refills, self.intro_offers, self.party_wallets = db.execute("""
+            self.refills, self.intro_offers, self.party_wallets, self.period_statements = db.execute("""
                 SELECT coalesce(has_function_privilege(to_regprocedure('webos_ledger.refill_command(text,uuid,jsonb)'), 'EXECUTE'), false),
                     EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
                       WHERE n.nspname='webos_credit' AND p.proname='publish_offer' AND p.pronargs=6
                       AND has_schema_privilege(n.oid,'USAGE') AND has_function_privilege(p.oid,'EXECUTE')),
                     EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
                       WHERE n.nspname='webos_business' AND p.proname='wallet_command' AND p.pronargs=4
-                      AND has_schema_privilege(n.oid,'USAGE') AND has_function_privilege(p.oid,'EXECUTE'))
+                      AND has_schema_privilege(n.oid,'USAGE') AND has_function_privilege(p.oid,'EXECUTE')),
+                    coalesce(has_function_privilege(to_regprocedure(
+                      'webos_ledger.period_statement(text,uuid,uuid,boolean,bigint,bigint,bigint,bigint,text)'), 'EXECUTE'), false)
             """).fetchone()
         if compute_service:
             self.ledger = PostgresComputeLedger(compute_service, origin, thumbprint)
@@ -133,6 +135,12 @@ class PostgresLedgerGateway(_BoundLedger):
                     party_wallets.validate(request)
                     value, = db.execute("SELECT webos_business.wallet_command(%s,%s,%s,%s)",
                                         (principal.sub, sid, Jsonb(request), self.transfers)).fetchone()
+                elif op == "period-statement":
+                    if not self.period_statements:
+                        raise LedgerError("Dated statements are unavailable.")
+                    values = self.period_parameters(request)
+                    value, = db.execute("SELECT webos_ledger.period_statement(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                                        (principal.sub, sid, *values)).fetchone()
                 elif op == "resume-account":
                     if (not self.intro_offers or request.get("resource") != "ledger" or request.get("price") != "200"
                             or set(request) - {"sponsorship"} != {"resource", "operation", "due", "price"}
@@ -177,6 +185,8 @@ class PostgresLedgerGateway(_BoundLedger):
                                         (principal.sub, sid, Jsonb(request), self.transfers)).fetchone()
                 if self.party_wallets and op == "statement" and not request.get("treasury", False):
                     value["organizationWallets"] = True
+                if self.period_statements and op in ("statement", "party-statement"):
+                    value["periodStatements"] = True
                 if self.refills and request.get("operation") == "statement" and request.get("treasury") is True:
                     value["sponsoredRefills"] = True
                 if self.intro_offers and request.get("operation") == "statement" and request.get("treasury") is True:
@@ -188,6 +198,8 @@ class PostgresLedgerGateway(_BoundLedger):
                     value["accountTiming"] = self.account_timing(principal.sub, available=renewal_funds)
                 return value
         except psycopg.Error as error:
+            if request.get("operation") == "period-statement" and error.sqlstate == "42501":
+                raise party_wallets.PartyWalletError(403, error.diag.message_primary) from None
             if isinstance(request.get("operation"), str) and request["operation"] in party_wallets.REQUIRED:
                 if error.sqlstate in ("WB409", "WB422", "42501"):
                     status = {"WB409": 409, "WB422": 422, "42501": 403}[error.sqlstate]
@@ -203,3 +215,31 @@ class PostgresLedgerGateway(_BoundLedger):
                     return {"status": "declined", "message": message}
                 raise LedgerError(message) from None
             raise
+
+    @staticmethod
+    def period_parameters(request):
+        if (set(request) != {"resource", "operation", "business", "treasury", "from", "until", "after"}
+                or request["resource"] != "ledger" or type(request["treasury"]) is not bool
+                or type(request["from"]) is not int or type(request["until"]) is not int
+                or not 0 <= request["from"] < request["until"] <= 253402300799):
+            raise LedgerError("Choose a valid statement period.")
+        business = request["business"]
+        if business is not None:
+            try:
+                parsed = uuid.UUID(business)
+                if str(parsed) != business:
+                    raise ValueError
+            except (AttributeError, TypeError, ValueError):
+                raise LedgerError("Choose a valid organization wallet.") from None
+            business = parsed
+        after = request["after"]
+        if after is None:
+            return business, request["treasury"], request["from"], request["until"], None, None, None
+        if (not isinstance(after, dict) or set(after) != {"at", "operation", "row"} or type(after["at"]) is not int
+                or not request["from"] <= after["at"] < request["until"]
+                or not isinstance(after["operation"], str) or not after["operation"].isascii()
+                or not after["operation"].isdecimal() or not 1 <= len(after["operation"]) <= 19
+                or not 1 <= int(after["operation"]) < 2**63
+                or not isinstance(after["row"], str) or not 1 <= len(after["row"]) <= 50):
+            raise LedgerError("Choose a valid statement page.")
+        return business, request["treasury"], request["from"], request["until"], after["at"], int(after["operation"]), after["row"]
