@@ -164,7 +164,8 @@ class PostgresLedgerGateway(_BoundLedger):
                                             (principal.sub, sid, request["due"], 200)).fetchone()
                 elif request.get("operation") == "publish-intro-offer":
                     if (not self.intro_offers or request.get("resource") != "ledger"
-                            or set(request) != {"resource", "operation", "reference", "previous", "periods", "recoveryDays"}
+                            or set(request) - {"expectedWelcome"} != {"resource", "operation", "reference", "previous", "periods", "recoveryDays"}
+                            or request.get("expectedWelcome", "10000") not in ("10000", "100000")
                             or type(request["periods"]) is not int or not 1 <= request["periods"] <= 51
                             or type(request["recoveryDays"]) is not int or not 1 <= request["recoveryDays"] <= 2147483647):
                         raise LedgerError("Invalid introductory terms.")
@@ -173,6 +174,12 @@ class PostgresLedgerGateway(_BoundLedger):
                         previous = None if request["previous"] is None else uuid.UUID(request["previous"])
                     except (AttributeError, TypeError, ValueError):
                         raise LedgerError("Invalid offer reference.") from None
+                    expected = request.get("expectedWelcome", "10000")
+                    if expected == "100000":
+                        offer, = db.execute("SELECT webos_credit.public_offer()").fetchone()
+                        if not offer or offer.get("nextWelcome") != expected:
+                            raise LedgerError("Refresh and review the available signup terms.")
+                    db.execute("SELECT set_config('webos_credit.reviewed_welcome',%s,true)", (expected,))
                     value, = db.execute("SELECT webos_credit.publish_offer(%s,%s,%s,%s,%s,%s)",
                         (principal.sub, sid, reference, previous, request["periods"], request["recoveryDays"])).fetchone()
                 elif request.get("operation") in ("refill", "refill-receipt"):

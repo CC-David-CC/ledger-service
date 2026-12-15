@@ -40,3 +40,7 @@ Migration 008 records the fee accepted for each transfer. Existing payments rece
 Migrations 009 and 010 add sponsored refills to the Treasury operator's signed Ledger session. A refill moves the stated amount from the Treasury to one person's trial wallet. The receipt identifies the operator, beneficiary and purpose. Reusing the reference returns the original receipt when the details match. Another refill takes a new reference. A recipient's paid-through time advances when a renewal posts. The importer restores the author and purpose alongside each sponsored movement and preserves the accepted digest of an older six-table snapshot.
 
 Migration 011 reserves trial funds for introductory periods published in Accounts. Ledger shows the reserve separately from pending service holds, includes it in total held funds, and excludes it from spendable funds. Each covered four-hour renewal releases and spends 200 trial CC in one transaction. Its reference identifies the person and the original due time so the timer and a recovering user's confirmation can reopen the same receipt.
+
+### Enrollment amounts
+
+Install 012 before Accounts 018. The private enrollment table records the amount accepted at registration. A subject without an entry retains the historical 10,000 CC grant, including a pending signup or a retry of an existing receipt. Applying this migration does not move funds. Renewals, transfer prices and the initial supply are unchanged.
