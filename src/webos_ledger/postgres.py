@@ -165,7 +165,7 @@ class PostgresLedgerGateway(_BoundLedger):
                 elif request.get("operation") == "publish-intro-offer":
                     if (not self.intro_offers or request.get("resource") != "ledger"
                             or set(request) - {"expectedWelcome"} != {"resource", "operation", "reference", "previous", "periods", "recoveryDays"}
-                            or request.get("expectedWelcome", "10000") not in ("10000", "100000")
+                            or request.get("expectedWelcome", "10000") not in ("10000", "100000", "10000000")
                             or type(request["periods"]) is not int or not 1 <= request["periods"] <= 51
                             or type(request["recoveryDays"]) is not int or not 1 <= request["recoveryDays"] <= 2147483647):
                         raise LedgerError("Invalid introductory terms.")
@@ -175,7 +175,7 @@ class PostgresLedgerGateway(_BoundLedger):
                     except (AttributeError, TypeError, ValueError):
                         raise LedgerError("Invalid offer reference.") from None
                     expected = request.get("expectedWelcome", "10000")
-                    if expected == "100000":
+                    if expected != "10000":
                         offer, = db.execute("SELECT webos_credit.public_offer()").fetchone()
                         if not offer or offer.get("nextWelcome") != expected:
                             raise LedgerError("Refresh and review the available signup terms.")

@@ -44,3 +44,5 @@ Migration 011 reserves trial funds for introductory periods published in Account
 ### Enrollment amounts
 
 Install 012 before Accounts 018. The private enrollment table records the amount accepted at registration. A subject without an entry retains the historical 10,000 CC grant, including a pending signup or a retry of an existing receipt. Applying this migration does not move funds. Renewals, transfer prices and the initial supply are unchanged.
+
+Install 013 before Accounts 019. This adds 10,000,000 CC to the allowed enrollment amounts. Install the matching Ledger gateway before the Treasury operator reviews the replacement offer. Only a signed publication changes future signups. Earlier 10,000 and 100,000 CC enrollments keep their amounts. Retain the larger amount in the constraint even if an older offer is published again.
